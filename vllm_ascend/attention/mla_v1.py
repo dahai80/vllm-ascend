@@ -1044,6 +1044,21 @@ class AscendMLAImpl(MLAAttentionImpl):
         ascend_config = get_ascend_config()
         self.enable_kv_nz = ascend_config.enable_kv_nz
 
+        # HSA tier decode (issue #14 B1): created only for MLA layers whose
+        # impl satisfies the hsa contract (no RoPE); KDA layers never reach
+        # this class and other MLA models fail loudly in the manager.
+        self.hsa_tier = None
+        if ascend_config.enable_hsa_tier_decode:
+            from vllm_ascend.attention.hsa_tier_decode import HsaTierDecodeManager
+
+            self.hsa_tier = HsaTierDecodeManager(
+                self,
+                topk=ascend_config.hsa_tier_topk,
+                window=ascend_config.hsa_tier_window,
+                block=ascend_config.hsa_tier_block,
+                weights_path=ascend_config.hsa_tier_weights,
+            )
+
         self.ring_mla_mask_size = 512
 
         self.speculative_config = self.vllm_config.speculative_config
@@ -3401,6 +3416,26 @@ class AscendMLAImpl(MLAAttentionImpl):
     ) -> torch.Tensor:
         raise NotImplementedError("forward_mqa is not supported for MLA attention. Use forward() instead.")
 
+    def _forward_hsa_tier_decode(self, hidden_states, attn_metadata, output):
+        # Tier decode replaces the paged-KV read and the fused attention
+        # kernel with per-sequence hsa store decode; gate and o_proj follow
+        # the standard forward assembly.
+        num_decode_tokens = attn_metadata.num_decode_tokens
+        o_proj_input = torch.zeros(
+            (_EXTRA_CTX.num_tokens, self.num_heads * self.v_head_dim),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        gate = None
+        if getattr(self, "use_output_gate", False) and self.g_proj is not None:
+            gate = self.g_proj(hidden_states.contiguous())[0]
+        output_decode = self.hsa_tier.decode_step(hidden_states, attn_metadata)
+        o_proj_input[:num_decode_tokens] = output_decode.to(o_proj_input.dtype)
+        if gate is not None:
+            o_proj_input.mul_(torch.sigmoid(gate))
+        output[...] = self.o_proj(o_proj_input, is_prefill=False)[0]
+        return output
+
     def forward(
         self,
         layer_name,
@@ -3422,6 +3457,18 @@ class AscendMLAImpl(MLAAttentionImpl):
         )
 
         num_decode_tokens = attn_metadata.num_decode_tokens
+        # HSA tier decode handles pure-decode steps end to end; mixed
+        # prefill+decode batches are rejected instead of silently serving
+        # stale context. Pure-prefill steps fall through to the standard
+        # path and only append compressed rows to the tier stores.
+        if self.hsa_tier is not None:
+            if attn_metadata.num_prefills > 0 and num_decode_tokens > 0:
+                raise RuntimeError(
+                    "enable_hsa_tier_decode requires prefills and decodes in "
+                    "separate scheduler steps; got a mixed batch"
+                )
+            if attn_metadata.num_prefills == 0 and num_decode_tokens > 0:
+                return self._forward_hsa_tier_decode(hidden_states, attn_metadata, output)
         # The runner stores a fused MLA cache as one tensor, while the legacy
         # MLA implementation still expects separate NoPE/RoPE logical tensors.
         # Split it here as zero-copy views.
@@ -3514,6 +3561,11 @@ class AscendMLAImpl(MLAAttentionImpl):
         # result unless preprocessing produced a fused output gate.
         if preprocess_gate is not None:
             gate = preprocess_gate
+        # HSA tier decode: record compressed rows for prefill sequences after
+        # the standard preprocess has consumed them (rows are the raw kv_a
+        # output, recomputed inside the manager from hidden_states).
+        if self.hsa_tier is not None and prefill_preprocess_res is not None:
+            self.hsa_tier.append_prefill(hidden_states, attn_metadata)
         if decode_preprocess_res is not None:
             # MLA Preprocess for decoding
             if attn_metadata.external_flashmla is not None:

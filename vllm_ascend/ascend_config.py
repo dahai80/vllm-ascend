@@ -582,6 +582,16 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
+    # HSA tier decode (issue #14 B1): replace the MLA decode paged-KV read
+    # with a per-(layer, sequence) compressed-row tier store and two-level
+    # top-k search from the hsa package. Requires hsa installed, a
+    # hsa_tier_weights checkpoint keyed by layer index, use_mla_rope=False,
+    # prefix caching disabled, and prefills/decodes in separate steps.
+    enable_hsa_tier_decode: bool = False
+    hsa_tier_topk: int = 64
+    hsa_tier_window: int = 512
+    hsa_tier_block: int = 2048
+    hsa_tier_weights: str = ""
     kv_pool_range_debug: bool = False
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     sfa_dcp_force_tmajor_restore: bool = False
