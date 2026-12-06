@@ -116,7 +116,20 @@ class HsaTierDecodeManager:
             )
         self.stores: dict = {}
         self.last_len: dict = {}
+        self.first_row_fp: dict = {}
         self._weights_device = None
+
+    def rollback(self, key, total):
+        # C4 speculative-decode rollback: drop draft-token rows that the
+        # sampler rejected. Sealed pages are immutable (TierStore.truncate
+        # enforces this), so the caller must roll back before the rejected
+        # tokens cross a page-seal boundary (draft batches are far smaller
+        # than a 2048-row page in practice).
+        store = self.stores.get(key)
+        if store is None:
+            return
+        store.truncate(total)
+        self.last_len[key] = total
 
     def _ensure_weights(self, device):
         if self._weights_device == device:
@@ -166,8 +179,39 @@ class HsaTierDecodeManager:
                 f"{expected_total}; disable prefix caching and keep prefills/decodes in "
                 "separate scheduler steps under enable_hsa_tier_decode"
             )
+        if store.total == 0:
+            # C1 cross-request guard: fingerprint the first row so a block-key
+            # reuse with identical length but different content is caught on
+            # the next append.
+            self._fingerprint(key, store, rows[0])
+        else:
+            self._verify_fingerprint(key, store)
         store.append(rows)
         self.last_len[key] = expected_total
+
+    @staticmethod
+    def _row_fingerprint(row):
+        f = row.float()
+        return (float(f.sum()), float(f.pow(2).sum()))
+
+    def _fingerprint(self, key, store, row):
+        fp = self._row_fingerprint(row)
+        prev = self.first_row_fp.get(key)
+        if prev is not None and prev != fp:
+            raise RuntimeError(
+                f"hsa tier store content mismatch for layer {self.layer_idx} block key {key}: "
+                "block key reused with different prefix content (adversarial or stale "
+                "reuse); refusing to append"
+            )
+        self.first_row_fp[key] = fp
+
+    def _verify_fingerprint(self, key, store):
+        fp = self._row_fingerprint(store.gather_rows(torch.zeros(1, dtype=torch.long, device=store.w_k_lat.device))[0])
+        if self.first_row_fp.get(key) != fp:
+            raise RuntimeError(
+                f"hsa tier store first-row fingerprint changed for layer {self.layer_idx} "
+                f"block key {key}; store state was corrupted or key was reused"
+            )
 
     def append_prefill(self, hidden_states, attn_metadata):
         # Pure-prefill (or chunked-prefill) step: append each prefill

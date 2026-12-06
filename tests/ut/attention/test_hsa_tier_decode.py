@@ -179,3 +179,38 @@ def test_decode_isolation_across_sequences(tmp_path):
     # Sequence isolation: B's store never saw the needle.
     assert not torch.any(torch.all(store_b.rows_tensor() == needle, dim=-1)), "needle leaked into sequence B"
     assert picked_a.shape[0] <= 4 + store_a.window
+
+
+def test_adversarial_same_length_reuse_rejected(tmp_path):
+    # C1: alternating prefixes with identical lengths but different content
+    # must be caught by the first-row fingerprint, not just the length check.
+    impl, w_q_lat, w_k_lat = _make_impl()
+    mgr = _manager(impl, w_q_lat, w_k_lat, tmp_path)
+    mgr._ensure_weights(torch.device("cpu"))
+    rows_a = torch.randn(6, KV_LORA + ROPE) * 0.1
+    mgr._append_checked(501, rows_a, 6)
+    mgr._append_checked(501, torch.randn(1, KV_LORA + ROPE) * 0.1, 7)
+    # "New request" reuses block key 501 with a fresh store of the same
+    # length but different content: the fingerprint must fire.
+    mgr.stores[501] = type(mgr.stores[501])(mgr.attn, mgr.w_k_lat, window=8, block=16, device="cpu")
+    with pytest.raises(RuntimeError, match="content mismatch"):
+        mgr._append_checked(501, torch.randn(6, KV_LORA + ROPE) * 0.1, 6)
+
+
+def test_rollback_drops_rejected_draft_rows(tmp_path):
+    # C4: spec-decode rollback trims the store back to the accepted length
+    # and subsequent appends continue from there.
+    impl, w_q_lat, w_k_lat = _make_impl()
+    mgr = _manager(impl, w_q_lat, w_k_lat, tmp_path)
+    mgr._ensure_weights(torch.device("cpu"))
+    rows = torch.randn(10, KV_LORA + ROPE) * 0.1
+    mgr._append_checked(601, rows, 10)
+    draft = torch.randn(3, KV_LORA + ROPE) * 0.1
+    mgr._append_checked(601, draft, 13)
+    mgr.rollback(601, 11)
+    store = mgr.stores[601]
+    assert store.total == 11
+    assert mgr.last_len[601] == 11
+    assert torch.equal(store.rows_tensor(), torch.cat([rows[:10], draft[:1]]))
+    mgr._append_checked(601, torch.randn(1, KV_LORA + ROPE) * 0.1, 12)
+    assert store.total == 12
